@@ -140,6 +140,8 @@ def _add_potholes(f_veh, speed, events, fs, rng):
 
     Potholes are only placed while moving (speed > 2 m/s), at least 1 s away
     from any braking event, and at least 2 s apart from each other.
+
+    Returns the modified f_veh and a list of {"t_start", "duration"} dicts (s).
     """
     n = len(speed)
     allowed = speed > 2.0
@@ -149,6 +151,7 @@ def _add_potholes(f_veh, speed, events, fs, rng):
         hi = int((ev.t_end + 1.0) * fs)
         allowed[lo:hi] = False
 
+    potholes = []
     for _ in range(N_POTHOLES):
         i = rng.choice(np.flatnonzero(allowed))
         n_bump = int(round(rng.uniform(0.05, 0.10) * fs))
@@ -158,7 +161,8 @@ def _add_potholes(f_veh, speed, events, fs, rng):
         # np.outer turns (n_bump,) shape and (3,) direction into an (n_bump, 3) block
         f_veh[i:i + n_bump] += amp * np.outer(shape, direction)
         allowed[max(i - 2 * fs, 0):min(i + 2 * fs, n)] = False
-    return f_veh
+        potholes.append({"t_start": i / fs, "duration": n_bump / fs})
+    return f_veh, potholes
 
 
 def make_trip(vehicle_type="car", roll_deg=0, pitch_deg=0, yaw_deg=0, duration_s=600, seed=0):
@@ -264,7 +268,7 @@ def make_trip(vehicle_type="car", roll_deg=0, pitch_deg=0, yaw_deg=0, duration_s
     # Specific force a perfectly mounted accelerometer would read, shape (N, 3).
     # z = +G because the accelerometer feels the road pushing up against gravity.
     f_veh = np.column_stack([a_long, a_lat, np.full(n_total, G)])
-    f_veh = _add_potholes(f_veh, speed, events, fs, rng)
+    f_veh, potholes = _add_potholes(f_veh, speed, events, fs, rng)
 
     # ---- 4. Mounting rotation ----------------------------------------------------
     # R describes the device's orientation in the vehicle frame: it maps a vector
@@ -299,5 +303,6 @@ def make_trip(vehicle_type="car", roll_deg=0, pitch_deg=0, yaw_deg=0, duration_s
             "pitch_deg": pitch_deg,
             "yaw_deg": yaw_deg,
             "fs": fs,
+            "potholes": potholes,
         },
     }
