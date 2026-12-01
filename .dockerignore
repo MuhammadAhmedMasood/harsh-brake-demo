@@ -1,0 +1,8 @@
+.venv
+.git
+notebooks
+tests
+__pycache__
+*.ipynb
+CLAUDE.md
+.claude
