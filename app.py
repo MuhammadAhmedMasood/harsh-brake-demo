@@ -27,11 +27,13 @@ from detect import (  # noqa: E402
 )
 from simulate import G, make_trip  # noqa: E402
 
-GITHUB_URL = "https://github.com/your-username/harsh-brake-demo"  # placeholder: edit me
+GITHUB_URL = "https://github.com/MuhammadAhmedMasood/harsh-brake-demo"
 DISPLAY_FS = 10  # Hz, plotting only
 
 COLORS = {
+    "naive": "#6f6e69",
     "signal": "#2a78d6",
+    "missed": "#d03b3b",
     "harsh": "#eb6834",
     "pothole": "#1baf7a",
     "detected": "#0b0b0b",
@@ -78,6 +80,15 @@ def run_demo(vehicle_type, roll_deg, pitch_deg, yaw_deg, seed):
     calib_disp = lowpass_causal(veh.f_x.to_numpy(), DETECT_LOWPASS_HZ, fs)[::step] / G
 
     pothole_fp = int((calib_eval["table"].cause == "pothole").sum())
+
+    # Harsh events the naive pipeline missed. evaluate() records each match in
+    # the "cause" column as "harsh event <index>", so collect those indices and
+    # keep the harsh events that never appear. This reuses evaluate's own
+    # matching rule instead of re-implementing it here.
+    naive_tab = naive_eval["table"]
+    caught = {int(c.split()[-1]) for c in naive_tab.cause[naive_tab.label == "TP"]}
+    harsh_events = events[events.is_harsh]
+    naive_missed = harsh_events[~harsh_events.index.isin(caught)]
     return {
         "calib_error_deg": calib_error_deg,
         "n_harsh": int(events.is_harsh.sum()),
@@ -93,7 +104,8 @@ def run_demo(vehicle_type, roll_deg, pitch_deg, yaw_deg, seed):
         "calib": calib_disp,
         "naive_det": naive_det,
         "calib_det": calib_det,
-        "harsh_events": events[events.is_harsh],
+        "harsh_events": harsh_events,
+        "naive_missed": naive_missed,
         "pothole_t": [p["t_start"] for p in potholes],
     }
 
@@ -110,57 +122,90 @@ def make_figure(res):
             "Calibrated + vehicle-specific threshold",
         ),
     )
+    # (row, signal, threshold, detections, missed events to flag, trace name, colour, y label)
+    no_missed = res["harsh_events"].iloc[0:0]   # empty: the calibrated panel shows no "missed" marks
     panels = [
-        (1, res["naive"], FIXED_THRESHOLD_G, res["naive_det"], "raw device ax (2 Hz)"),
-        (2, res["calib"], res["class_threshold"], res["calib_det"], "calibrated f_x (2 Hz)"),
+        (1, res["naive"], FIXED_THRESHOLD_G, res["naive_det"], res["naive_missed"],
+         "raw device ax (2 Hz)", COLORS["naive"], "raw camera x-axis (g)"),
+        (2, res["calib"], res["class_threshold"], res["calib_det"], no_missed,
+         "calibrated f_x (2 Hz)", COLORS["signal"], "longitudinal accel (g)"),
     ]
-    for row, signal, threshold, det, name in panels:
-        # Markers sit just below the lowest point of the panel so they never cover the signal.
-        y_det = min(signal.min(), -threshold) - 0.08
-        y_pot = y_det - 0.07
+    t = res["t"]
+
+    def below_signal(signal, t0, t1, gap=0.07):
+        """y just under the lowest point of the signal between t0 and t1."""
+        window = (t >= t0) & (t <= t1)
+        return signal[window].min() - gap
+
+    for row, signal, threshold, det, missed, name, color, ylabel in panels:
+        # Potholes go in a band under everything else so they never cover the signal.
+        y_pot = min(signal.min(), -threshold) - 0.17
 
         for _, ev in res["harsh_events"].iterrows():
             fig.add_vrect(x0=ev.t_start, x1=ev.t_end, fillcolor=COLORS["harsh"],
                           opacity=0.2, line_width=0, row=row, col=1)
 
-        fig.add_trace(go.Scatter(x=res["t"], y=signal, mode="lines", name=name,
-                                 line=dict(color=COLORS["signal"], width=1.5)), row=row, col=1)
+        fig.add_trace(go.Scatter(x=t, y=signal, mode="lines", name=name,
+                                 hovertemplate="%{y:.2f} g",
+                                 line=dict(color=color, width=1.5)), row=row, col=1)
         fig.add_hline(y=-threshold, line_dash="dash", line_color=COLORS["threshold"], line_width=1,
                       annotation_text=f"−{threshold} g", annotation_position="bottom right",
                       row=row, col=1)
 
-        # One trace for all detections: segments separated by None (Plotly breaks the line there).
-        xs, ys = [], []
-        for _, d in det.iterrows():
-            xs += [d.start, d.end, None]
-            ys += [y_det, y_det, None]
-        fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", name="detected harsh brake",
-                                 line=dict(color=COLORS["detected"], width=6),
-                                 showlegend=False), row=row, col=1)
+        # One large marker per detection, centred in time, just under that brake's dip.
+        fig.add_trace(go.Scatter(
+            x=[(d.start + d.end) / 2 for _, d in det.iterrows()],
+            y=[below_signal(signal, d.start, d.end) for _, d in det.iterrows()],
+            mode="markers", name="detected harsh brake", showlegend=False,
+            hoverinfo="skip",
+            marker=dict(symbol="triangle-up", size=15, color=COLORS["detected"],
+                        line=dict(color="white", width=1.5)),
+        ), row=row, col=1)
+
+        # Red X under each true harsh brake this pipeline missed (naive panel only).
+        fig.add_trace(go.Scatter(
+            x=[(ev.t_start + ev.t_end) / 2 for _, ev in missed.iterrows()],
+            y=[below_signal(signal, ev.t_start, ev.t_end) for _, ev in missed.iterrows()],
+            mode="markers", name="missed harsh brake", showlegend=False,
+            hoverinfo="skip",
+            marker=dict(symbol="x", size=15, color=COLORS["missed"],
+                        line=dict(color="white", width=1)),
+        ), row=row, col=1)
 
         fig.add_trace(go.Scatter(x=res["pothole_t"], y=[y_pot] * len(res["pothole_t"]),
-                                 mode="markers", name="pothole",
+                                 mode="markers", name="pothole", hoverinfo="skip",
                                  marker=dict(symbol="triangle-up", size=8, color=COLORS["pothole"]),
                                  showlegend=False), row=row, col=1)
 
+        fig.update_yaxes(title_text=ylabel, row=row, col=1)
+
     # Legend-only stand-ins (x=[None] draws nothing). Shaded rectangles never get a
-    # legend entry, and a detection trace with no detections would drop out of the
-    # legend, so these three entries are added once, independent of the data.
+    # legend entry, and a marker trace with no points would drop out of the legend,
+    # so these entries are added once, independent of the data.
     legend_items = [
         ("true harsh brake", dict(mode="markers", marker=dict(symbol="square", size=12,
                                                               color=COLORS["harsh"], opacity=0.35))),
-        ("detected harsh brake", dict(mode="lines", line=dict(color=COLORS["detected"], width=6))),
+        ("detected harsh brake", dict(mode="markers", marker=dict(symbol="triangle-up", size=13,
+                                                                  color=COLORS["detected"]))),
+        ("missed harsh brake", dict(mode="markers", marker=dict(symbol="x", size=13,
+                                                                color=COLORS["missed"]))),
         ("pothole", dict(mode="markers", marker=dict(symbol="triangle-up", size=8,
                                                      color=COLORS["pothole"]))),
     ]
     for name, style in legend_items:
         fig.add_trace(go.Scatter(x=[None], y=[None], name=name, **style))
 
-    fig.update_yaxes(title_text="longitudinal accel (g)", gridcolor="#e4e3df", zeroline=False)
+    fig.update_yaxes(gridcolor="#e4e3df", zeroline=False)
     fig.update_xaxes(gridcolor="#e4e3df")
     fig.update_xaxes(title_text="time (s)", row=2, col=1)
     fig.update_layout(template="plotly_white", height=620, margin=dict(l=10, r=10, t=60, b=10),
-                      legend=dict(orientation="h", y=1.1, x=0), hovermode="x unified")
+                      legend=dict(orientation="h", y=1.1, x=0), hovermode="x unified",
+                      hoverlabel=dict(namelength=-1))
+    # Tooltip formatting: time to 0.1 s; full trace names (namelength=-1 = never
+    # truncate); signal values in g. Marker traces use hoverinfo="skip": in
+    # unified hover they would otherwise report the nearest marker even when it
+    # is far away, and their y value is only a drawing position.
+    fig.update_xaxes(hoverformat=".1f")
     return fig
 
 
@@ -186,12 +231,16 @@ with tab_brake:
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Calibration error", f"{res['calib_error_deg']:.1f}°")
-    m2.metric("Harsh brakes found (naive → calibrated)",
-              f"{res['naive_tp']}/{res['n_harsh']} → {res['calib_tp']}/{res['n_harsh']}")
+    m2.metric("Harsh brakes caught",
+              f"{res['naive_tp']}/{res['n_harsh']} → {res['calib_tp']}/{res['n_harsh']}",
+              help="naive → calibrated")
     m3.metric("False alarms (naive → calibrated)", f"{res['naive_fp']} → {res['calib_fp']}")
     m4.metric("Potholes rejected", f"{res['potholes_rejected']}/{res['n_potholes']}")
 
-    st.plotly_chart(make_figure(res))
+    st.caption("Drag pitch or yaw: the naive panel misses or invents harsh brakes; the calibrated one doesn't.")
+    # Hide Plotly's hover toolbar: it covers the legend while screen-sharing.
+    # Click-drag still zooms and double-click still resets the view.
+    st.plotly_chart(make_figure(res), config={"displayModeBar": False})
 
     with st.expander("How it works"):
         st.markdown(
