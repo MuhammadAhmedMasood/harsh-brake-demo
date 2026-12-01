@@ -25,6 +25,17 @@ from detect import (  # noqa: E402
     evaluate,
     lowpass_causal,
 )
+from risk import (  # noqa: E402
+    HARSH_COLS,
+    TRUE_HARSH_RELATIVITY,
+    fit_frequency_model,
+    predict_rate,
+    rate_from_relativities,
+    risk_score,
+    simulate_portfolio,
+)
+# detect.py also has an evaluate(), used by tab 1, so give this one its own name.
+from risk import evaluate as evaluate_risk  # noqa: E402
 from simulate import G, make_trip  # noqa: E402
 
 GITHUB_URL = "https://github.com/MuhammadAhmedMasood/harsh-brake-demo"
@@ -210,6 +221,79 @@ def make_figure(res):
 
 
 # ---------------------------------------------------------------------------
+# Risk score tab: computation (cached) and lift chart
+# ---------------------------------------------------------------------------
+HARSH_TERM = "harsh brakes (per +1 / 100 km)"
+
+
+@st.cache_data(show_spinner="Simulating 20,000 drivers…")
+def load_portfolio():
+    """The simulated portfolio, built once per server and reused by every rerun."""
+    return simulate_portfolio(n_drivers=20_000, seed=0)
+
+
+@st.cache_data(show_spinner="Fitting the claim-frequency model…")
+def run_risk(pipeline):
+    """Fit and evaluate the frequency GLM on one pipeline's harsh-brake counts.
+
+    pipeline is "calibrated" or "naive" (the keys of risk.HARSH_COLS), so the
+    cache holds two results. The fitted statsmodels object is not returned:
+    cache_data stores results by pickling them, and formula-based models don't
+    pickle reliably. Everything the page needs is plain tables and numbers;
+    pricing a new driver only needs the relativity table.
+    """
+    df = load_portfolio()
+    col = HARSH_COLS[pipeline]
+    fit = fit_frequency_model(df, col, seed=0)
+    ev = evaluate_risk(fit["model"], fit["test"], col)
+
+    # Every driver's predicted rate: the reference for the 0-100 score and for
+    # "relativity vs portfolio average" (exposure-weighted, i.e. total expected
+    # claims / total exposure).
+    all_rates = predict_rate(fit["model"], df)
+    avg_rate = float((all_rates * df["exposure"]).sum() / df["exposure"].sum())
+    return {
+        "relativities": fit["relativities"],
+        "dispersion": float(fit["dispersion"]),
+        "deciles": ev["deciles"],
+        "gini": float(ev["gini"]),
+        "oracle_gini": float(ev["oracle_gini"]),
+        "top_decile_lift": float(ev["top_decile_lift"]),
+        "reference_rates": all_rates,
+        "avg_rate": avg_rate,
+    }
+
+
+def make_lift_figure(deciles, bar_color, y_max):
+    """Bars = actual claims per 10,000 km per decile; markers = model prediction.
+
+    y_max is shared by both pipelines so switching between them shows the bars
+    really changing, rather than the axis silently rescaling.
+    """
+    x = deciles.index.astype(int)
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=x, y=deciles["actual_freq"], name="actual", marker_color=bar_color,
+                         hovertemplate="decile %{x}: %{y:.3f} actual<extra></extra>"))
+    fig.add_trace(go.Scatter(x=x, y=deciles["predicted_freq"], name="predicted", mode="markers",
+                             marker=dict(size=11, color=COLORS["detected"],
+                                         line=dict(color="white", width=1.5)),
+                             hovertemplate="decile %{x}: %{y:.3f} predicted<extra></extra>"))
+    fig.update_xaxes(title_text="predicted-risk decile (1 = safest)", tickmode="linear", dtick=1,
+                     gridcolor="#e4e3df")
+    fig.update_yaxes(title_text="claims per 10,000 km", gridcolor="#e4e3df", range=[0, y_max])
+    fig.update_layout(template="plotly_white", height=360, margin=dict(l=10, r=10, t=30, b=10),
+                      legend=dict(orientation="h", y=1.1, x=0), bargap=0.15)
+    return fig
+
+
+def relativity_display(relativities):
+    """Relativity table rounded for reading; tiny p-values shown as '<0.001'."""
+    out = relativities.round(3)
+    out["p_value"] = [("<0.001" if p < 0.001 else f"{p:.3f}") for p in relativities["p_value"]]
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Page
 # ---------------------------------------------------------------------------
 st.set_page_config(page_title="Harsh-brake detection prototype", layout="wide")
@@ -257,7 +341,71 @@ with tab_brake:
         )
 
 with tab_risk:
-    st.info("Coming next")
+    st.caption("Simulated 20,000-driver portfolio. Illustrative only.")
+
+    # key= gives each widget a unique identity; tab 1 has a "Vehicle type"
+    # selectbox too, and two identical widgets on one page would clash.
+    choice = st.radio("Harsh-brake counts from", ["Calibrated pipeline", "Naive pipeline"],
+                      horizontal=True, key="risk_pipeline")
+    pipeline = "calibrated" if choice.startswith("Calibrated") else "naive"
+    rr = run_risk(pipeline)
+    harsh_rel = rr["relativities"].loc[HARSH_TERM, "relativity"]
+
+    m1, m2, m3 = st.columns(3)
+    # delta_color/delta_arrow "off" turn the delta into a plain grey note.
+    m1.metric("Holdout Gini", f"{rr['gini']:.3f}", delta=f"oracle {rr['oracle_gini']:.3f}",
+              delta_color="off", delta_arrow="off",
+              help="How well the model ranks drivers on unseen data (0 = random). "
+                   "Oracle = ranking by the true simulated rate, the best possible.")
+    m2.metric("Top-decile lift", f"{rr['top_decile_lift']:.2f}×",
+              help="Claim frequency of the riskiest 10 % of drivers vs the holdout average.")
+    m3.metric("Harsh-brake relativity", f"×{harsh_rel:.2f}",
+              delta=f"true ×{TRUE_HARSH_RELATIVITY}" if pipeline == "calibrated" else None,
+              delta_color="off", delta_arrow="off",
+              help="Claim-rate multiplier per +1 harsh brake per 100 km.")
+    if pipeline == "naive":
+        st.caption("Naive counts are on a different scale (missed + invented brakes), "
+                   "so compare Gini and lift, not the relativity.")
+
+    left, right = st.columns([3, 2])
+    with left:
+        st.markdown("**Holdout lift chart** (claims per 10,000 km by predicted-risk decile)")
+        bar_color = COLORS["signal"] if pipeline == "calibrated" else COLORS["naive"]
+        # Same y-axis for both pipelines: the tallest bar or marker in either, plus 10 % headroom.
+        y_max = 1.1 * max(run_risk(p)["deciles"][["actual_freq", "predicted_freq"]].to_numpy().max()
+                          for p in HARSH_COLS)
+        st.plotly_chart(make_lift_figure(rr["deciles"], bar_color, y_max),
+                        config={"displayModeBar": False})
+        st.caption("Switch to Naive: the lift flattens and Gini drops. "
+                   "Noisy measurements weaken the price signal.")
+    with right:
+        st.markdown("**Relativities** (exp of GLM coefficients, 95 % CI)")
+        st.dataframe(relativity_display(rr["relativities"]))
+        st.caption(f"Dispersion (Pearson χ² / df): {rr['dispersion']:.2f}. Near 1 means the Poisson "
+                   "assumption holds.")
+
+    # Scoring always uses the calibrated model, whatever the radio says.
+    with st.container(border=True):
+        st.markdown("**Score a driver** (calibrated model)")
+        calib = run_risk("calibrated")
+        s1, s2, s3, s4 = st.columns(4)
+        harsh_in = s1.slider("Harsh brakes per 100 km", 0.0, 2.0, 0.3, 0.05, key="risk_harsh")
+        night_in = s2.slider("Night share", 0.0, 0.5, 0.15, 0.01, key="risk_night")
+        vehicle_in = s3.selectbox("Vehicle", ["car", "van", "truck"], key="risk_vehicle")
+        km_in = s4.slider("Annual km", 2_000, 100_000, 15_000, 1_000, key="risk_km")
+
+        # rate per 10,000 km = product of relativities; claims scale with distance.
+        rate = rate_from_relativities(calib["relativities"], harsh_in, night_in, vehicle_in)
+        expected_claims = rate * km_in / 10_000
+        score = float(risk_score(rate, calib["reference_rates"]))
+
+        o1, o2, o3 = st.columns(3)
+        o1.metric("Expected claims per year", f"{expected_claims:.3f}")
+        o2.metric("Rate vs portfolio average", f"{rate / calib['avg_rate']:.2f}×",
+                  help="Claims per km relative to the average driver in the portfolio.")
+        o3.metric("Score (100 = safest)", f"{score:.0f}")
+        st.caption("Score reflects how you drive (rate per km). "
+                   "Price reflects how you drive × how much you drive.")
 
 st.divider()
 st.markdown(f"Source code: [{GITHUB_URL}]({GITHUB_URL})")
